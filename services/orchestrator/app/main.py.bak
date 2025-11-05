@@ -1,0 +1,94 @@
+﻿from fastapi import FastAPI, BackgroundTasks
+from pydantic import BaseModel
+from datetime import datetime
+import os, uuid, json, redis
+from minio import Minio
+
+app = FastAPI(title="ModelFactory Orchestrator", version="0.1")
+from fastapi.middleware.cors import CORSMiddleware
+
+# --- CORS Setup ---
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # you can later restrict to http://localhost:3000
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- Connections ---
+r = redis.Redis(host="redis", port=6379, decode_responses=True)
+minio = Minio("minio:9000", access_key="minioadmin", secret_key="minioadmin123", secure=False)
+BUCKET = "model-blueprints"
+if not minio.bucket_exists(BUCKET):
+    minio.make_bucket(BUCKET)
+
+# --- Schemas ---
+class ModelRequest(BaseModel):
+    scope: str
+    description: str
+    data_strategy: str = "RAG"
+    golden_tests: list[str]
+
+# --- Helpers ---
+def save_to_minio(model_id: str, data: dict):
+    tmp = f"/tmp/{model_id}.json"
+    with open(tmp, "w") as f: json.dump(data, f, indent=2)
+    minio.fput_object(BUCKET, f"{model_id}.json", tmp)
+    os.remove(tmp)
+
+# --- Endpoints ---
+@app.post("/create_model")
+def create_model(req: ModelRequest, tasks: BackgroundTasks):
+    model_id = str(uuid.uuid4())[:8]
+    payload = {
+        "id": model_id,
+        "scope": req.scope,
+        "description": req.description,
+        "data_strategy": req.data_strategy,
+        "golden_tests": req.golden_tests,
+        "status": "pending",
+        "created_at": datetime.utcnow().isoformat()
+    }
+    save_to_minio(model_id, payload)
+    r.lpush("model_queue", json.dumps(payload))
+    return {"message": "Model blueprint created", "model_id": model_id}
+
+@app.get("/list_models")
+def list_models():
+    objects = minio.list_objects(BUCKET)
+    return [obj.object_name for obj in objects]
+
+@app.get("/status/{model_id}")
+def get_status(model_id: str):
+    try:
+        data = minio.get_object(BUCKET, f"{model_id}.json")
+        return json.load(data)
+    except Exception as e:
+        return {"error": str(e)}
+
+
+from fastapi import Request
+
+@app.post("/ai/{model_id}/chat")
+async def chat_with_model(model_id: str, request: Request):
+    try:
+        payload = await request.json()
+        user_message = payload.get("message", "")
+        data = minio.get_object(BUCKET, f"{model_id}.json")
+        cfg = json.load(data)
+
+        # Simulated inference based on scope keywords
+        if "code" in cfg["scope"].lower() or "coder" in cfg["scope"].lower():
+            reply = f"Here is a Python example based on your request: \\n\\ndef example():\\n    print('Hello from {cfg['scope']}!')"
+        else:
+            reply = f"Model '{cfg['scope']}' acknowledges: '{user_message}'"
+
+        return {
+            "model_id": model_id,
+            "scope": cfg["scope"],
+            "reply": reply,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+    except Exception as e:
+        return {"error": str(e)}
